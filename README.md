@@ -1,5 +1,7 @@
 # MoviePilot-Plugins
 
+> 本分支增加了 [网盘订阅助手 · 移花宫候选确认模式](preview/README.md)。该模式需要单独构建，下面的原版市场安装方式仍使用完整模式。
+
 > [!NOTE]
 > MoviePilot 第三方插件仓库。
 

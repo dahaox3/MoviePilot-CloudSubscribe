@@ -3,7 +3,6 @@ from typing import Any, Dict, Iterable, List, Optional
 from urllib.parse import quote
 
 from .matching import unique_texts
-from ..utils.magnet import parse_magnet_metadata
 
 _SIZE_REGEX = re.compile(r"(\d+(?:\.\d+)?)\s*(PB|TB|GB|MB|KB|B)?", re.IGNORECASE)
 _MAGNET_REGEX = re.compile(r"magnet:\?xt=urn:btih:[a-zA-Z0-9]{32,40}[^\s\"'<>]*", re.IGNORECASE)
@@ -93,6 +92,9 @@ def media_titles(mediainfo: Any) -> List[str]:
 def normalize_magnets(
         resources: Iterable[Dict[str, Any]], source: str
 ) -> List[Dict[str, Any]]:
+    # 仅完整模式解析磁力元数据。候选模式不创建种子缓存或请求外部服务。
+    from ..utils.magnet import parse_magnet_metadata
+
     normalized = []
     seen = set()
     for resource in resources or []:
