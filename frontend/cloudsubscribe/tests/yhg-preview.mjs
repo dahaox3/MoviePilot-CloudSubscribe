@@ -74,7 +74,7 @@ const button = (label) =>
         .trim() === label,
   )
 const ref = "a".repeat(40)
-const candidate = { resource_ref: ref, title: "Example 2008", reasons: ["片名匹配"], review: [] }
+const candidate = { resource_ref: ref, title: "Example 2008 中字", subtitle: "中字", reasons: ["片名匹配"], review: [] }
 const demo = { id: 0, name: "Big Buck Bunny", items: [] }
 const rows = [demo]
 let auto = true
@@ -110,6 +110,7 @@ try {
   await click("测试搜索")
   assert.ok(!button("提交到 115"))
   assert.ok(find((n) => n.text === candidate.title))
+  assert.ok(find((n) => n.text === "中文字幕"))
   await click("自动搜索已开")
   assert.equal(auto, false)
   rows.unshift({ id: 12, name: "Example", items: [candidate] })

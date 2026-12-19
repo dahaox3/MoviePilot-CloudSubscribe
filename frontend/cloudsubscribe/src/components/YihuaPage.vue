@@ -35,7 +35,7 @@
     </header>
     <p class="yh-muted yh-intro">
       {{ auto ? "新增订阅自动搜索，每 6 小时补搜一次。" : "已暂停自动搜索，仍可手动补搜。" }}
-      只查移花宫，不会自动提交到 115。MP 原有任务独立运行。
+      只显示标题标明中文字幕的版本，按文件从大到小排列。确认后才提交到 115。
     </p>
     <div v-if="error" class="yh-notice" role="alert">
       {{ error }}
@@ -85,6 +85,7 @@
         <div v-for="item in row.items.slice(0, expanded.has(row.id) ? 20 : 3)" :key="item.resource_ref" class="yh-item">
           <div class="yh-title">{{ item.title }}</div>
           <div class="yh-tags">
+            <b v-if="item.subtitle" :title="item.subtitle">中文字幕</b>
             <b v-if="item.resolution">{{ item.resolution }}</b>
             <span v-if="item.size">{{ size(item.size) }}</span>
             <span v-if="item.update_time">发布于 {{ item.update_time }}</span>

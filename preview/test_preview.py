@@ -70,8 +70,20 @@ def test_channel_parse(mp):
 ])
 def test_tv(mp, title, ok):
     q = mp.SearchQuery(NS(), "电视剧", season=2, target_episodes=(4,))
-    row, _ = mp.assess(dict(title=title, resource_ref=REF), q, ["Example", "例子"])
+    row, _ = mp.assess(dict(title=title + " [中文字幕]", resource_ref=REF), q, ["Example", "例子"])
     assert bool(row) is ok
+
+
+def test_strict_subtitles(mp):
+    from preview_plugin.search.yihuagong.service import subtitle_marker
+    for marker in ("中字", "中文字幕", "简体中文字幕", "繁體中文字幕", "中英双字", "中英双语字幕",
+                   "内封简中", "簡英特效字幕", "國粵雙語繁英字幕", "简繁英字幕", "简繁双语特效字幕",
+                   "CHS.SUBS", "zh-Hant.srt", "Chinese.Subtitles", "SUB.CHT", "字幕：中文"):
+        assert subtitle_marker("Example.2008.[" + marker + "].mkv"), marker
+    for marker in ("国语", "中文配音", "双语", "简体中文配音", "中英双语", "无字幕", "无中文字幕",
+                   "无中字", "不含中英字幕", "中文配音.英文字幕", "English Subtitles", "简中配音",
+                   "中文字幕组", "双语字幕", "国语中字另下", "NO Chinese Subs", "CHS.Audio", "国语.英字"):
+        assert not subtitle_marker("Example.2008.[" + marker + "].mkv"), marker
 
 
 def test_http_guardrails(mp, monkeypatch):
@@ -116,27 +128,31 @@ def test_official_form(mp, monkeypatch):
     from preview_plugin.search.yihuagong import client as c
     from contextlib import contextmanager
     client = c.YihuaClient()
-    home = b'<form action="/search" method="POST"><input name="csrf_token" value="sample" type="hidden"><input name="search"></form>'
+    home = b"<html></html>"
     calls = []
-    location = "/search-big%20buck%20bunny-0-0-1.html"
+    location = "/search-big%20buck%20bunny-1-1-1.html"
+    second = "/search-big%20buck%20bunny-1-1-2.html?pager_direction=next&time_range=all"
 
     @contextmanager
     def open_page(session, path, **kwargs):
         calls.append(path)
-        if "data" in kwargs:
-            assert dict(kwargs["data"]) == {"csrf_token": "sample", "search": "big buck bunny"}
+        if path == "/search-filter":
+            assert kwargs["params"] == {"q": "big buck bunny", "category": "1", "order": "1",
+                                        "size_range": "all", "time_range": "all"}
             yield NS(status_code=302, headers={"Location": location})
         else:
-            yield NS(status_code=200, iter_content=lambda size: [home if path == "/" else b'<div class="zsky-empty-card"></div>'])
+            next_link = second if path == location else "https://other.example/untrusted"
+            html = f'<meta charset="utf-8"><div class="zsky-empty-card"></div><a href="{next_link}">下一页</a>'
+            yield NS(status_code=200, iter_content=lambda size: [home if path == "/" else html.encode()])
 
     monkeypatch.setattr(client, "_open", open_page)
     assert client.search("Big Buck Bunny") == []
     assert client.search("Big Buck Bunny") == []
-    assert calls == ["/", "/search", location]
+    assert calls == ["/", "/search-filter", location, second]
     location = "https://other.example" + location
     with pytest.raises(c.SearchError, match="非搜索页"):
-        client._search_form(None, home, "big buck bunny")
-    assert calls[-1] == "/search"
+        client._search_form(None, "big buck bunny")
+    assert calls[-1] == "/search-filter"
 
 
 def test_detail_integrity(mp, monkeypatch):
@@ -159,14 +175,42 @@ def test_detail_integrity(mp, monkeypatch):
 def test_year_sorting_and_dedup(mp):
     q = mp.SearchQuery(NS(title="Example", year=2019), "电影", subscribe=NS(name="例子", resolution="1080p"))
     service = mp.YihuaDefinition.create_service(NS(search=lambda kw: [
-        dict(title="Example (2019) 720p", size=999, recent="", resource_ref="a"),
-        dict(title="Example (2019) 1080p", size=555, recent="", resource_ref="b"),
+        dict(title="Example (2019) 720p 中英双字", size=999, recent="2020", resource_ref="a"),
+        dict(title="Example (2019) 1080p 繁英字幕", size=555, recent="2026", resource_ref="b"),
         dict(title="Example (2008) 1080p", size=888, recent="", resource_ref="c"),
         dict(title="Example.S01E02.1080p", size=777, recent="", resource_ref="d"),
+        dict(title="Example (2019) 4k 国语", size=3000, recent="", resource_ref="e"),
+        dict(title="Example (2019) 4k 无中字", size=4000, recent="", resource_ref="f"),
     ]), {})
     rows, rejects = service.collect(q)
-    assert [i["resource_ref"] for i in rows] == ["b", "a"]
-    assert rejects == {"年份不符": 1, "类型不符": 1}
+    assert [i["resource_ref"] for i in rows] == ["a", "b"]
+    assert all(i["subtitle"] for i in rows)
+    assert rejects == {"年份不符": 1, "类型不符": 1, "未明确标注中文字幕": 2}
+
+
+def test_merge_before_limit(mp):
+    q = mp.SearchQuery(NS(title="Example", year=2019), "电影", subscribe=NS(name="例子"), result_limit=2)
+    def search(kw):
+        sizes = [1, 2, 3, 4, 5, 6] if kw == "例子" else [5, 7]
+        return [dict(title="Example (2019) 中字", size=s, recent="", resource_ref=str(s)) for s in sizes]
+    service = mp.YihuaDefinition.create_service(NS(search=search), {})
+    assert [i["size"] for i in service.search(q)] == [7, 6]
+
+
+def test_old_cache_is_not_submittable(mp, monkeypatch):
+    monkeypatch.setattr(mp, "SubscribeOper", lambda: NS(list=lambda: []))
+    plugin = mp.CloudSubscribe()
+    plugin.get_data = lambda key: dict(auto=False, results={"2": {"items": [{"resource_ref": REF}]}},
+                                       orders={REF: "已提交"})
+    plugin.init_plugin()
+    try:
+        assert not plugin._data["results"]
+        assert not plugin._data["auto"] and plugin._data["orders"][REF] == "已提交"
+        with pytest.raises(HTTPException) as err:
+            plugin.submit(mp.Submission(sid=2, ref=REF, confirmed=True))
+        assert err.value.status_code == 409
+    finally:
+        plugin.stop_service()
 
 
 def test_flow(mp, monkeypatch):
@@ -176,7 +220,7 @@ def test_flow(mp, monkeypatch):
     monkeypatch.setattr(mp, "_query", lambda sub: mp.SearchQuery(NS(title=sub.name, year=2019),
                                                                   "电影", subscribe=sub))
     monkeypatch.setattr(YihuaClient, "search", lambda self, kw: [
-        dict(title="Example (2019) 1080p", size=10, resource_ref=REF, recent="")])
+        dict(title="Example (2019) 1080p 中文字幕", size=10, resource_ref=REF, recent="")])
     monkeypatch.setattr(YihuaClient, "resolve", lambda self, ref: "fake")
     sent = []
     helper = NS(get_state=lambda: True, api=NS(add_offline_task_api=lambda payload:

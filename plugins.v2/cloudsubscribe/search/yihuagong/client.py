@@ -5,7 +5,7 @@ import time
 from collections import OrderedDict
 from email.utils import parsedate_to_datetime
 from threading import Lock
-from urllib.parse import urljoin, urlsplit
+from urllib.parse import parse_qs, urljoin, urlsplit
 
 from bs4 import BeautifulSoup
 from requests import Session
@@ -17,6 +17,8 @@ from ..magnet import parse_size_str
 
 BASE = "https://yhg007.com"
 HASH = r"[a-fA-F0-9]{40}"
+_SIZE_PAGE = re.compile(r"/search-(?:[a-zA-Z0-9._~-]|%[0-9a-fA-F]{2}){1,1200}-1-1-1\.html")
+_PAGE_LIMIT = 3
 _BAD_FILE = re.compile(r"\.(?:exe|msi|cmd|bat|js|scr|lnk|apk|iso\.exe|ps1|vbs|com|url|zip|rar|7z)\b", re.I)
 
 
@@ -33,9 +35,9 @@ def _cooldown(value: str) -> int:
         return 1800
 
 
-def parse_page(html: bytes) -> list[dict]:
+def parse_page(html: bytes | BeautifulSoup) -> list[dict]:
     """只收录影视分类且详情地址可验证的结果。"""
-    doc = BeautifulSoup(html, "html.parser")
+    doc = html if isinstance(html, BeautifulSoup) else BeautifulSoup(html, "html.parser")
     rows = doc.select("article.zsky-result-row")
     if not rows and not doc.select_one(".zsky-empty-card"):
         raise SearchError("搜索页结构已变化或需要验证，已暂停本轮搜索")
@@ -87,28 +89,34 @@ class YihuaClient:
         method = session.post if "data" in kwargs else session.get
         return method(BASE + path, timeout=10, allow_redirects=False, verify=True, stream=True, **kwargs)
 
-    def _search_form(self, session: Session, home: bytes, keyword: str) -> bytes:
-        """提交官网公开表单，只接受本站的搜索结果页。"""
-        form = BeautifulSoup(home, "html.parser").select_one("form[action='/search']")
-        if not form or str(form.get("method", "")).lower() != "post" or not form.select_one("input[name=search]"):
-            raise SearchError("首页搜索表单已变化，请稍后重试")
-        fields = [("csrf_token", field["value"]) for field in
-                  form.select("input[type=hidden][name=csrf_token][value]") if field["value"]]
-        if not fields:
-            raise SearchError("暂时无法读取站点搜索表单")
-        fields.append(("search", keyword))
-        with self._open(session, "/search", data=fields, headers={"Origin": BASE, "Referer": BASE + "/"}) as res:
+    def _search_form(self, session: Session, keyword: str) -> list[dict]:
+        """原站筛选表单的 category=1 是影视，order=1 是文件大小。"""
+        fields = {"q": keyword, "category": "1", "order": "1", "size_range": "all", "time_range": "all"}
+        with self._open(session, "/search-filter", params=fields, headers={"Referer": BASE + "/"}) as res:
             if res.status_code not in (301, 302, 303):
-                return self._read(res)
+                return parse_page(self._read(res))
             location = urlsplit(urljoin(BASE + "/", res.headers.get("Location", "")))
             if (location.scheme != "https" or location.netloc != urlsplit(BASE).netloc
-                    or location.query or location.fragment or not re.fullmatch(
-                        r"/search-(?:[a-zA-Z0-9._~-]|%[0-9a-fA-F]{2}){1,1200}-0-0-1\.html", location.path)):
+                    or location.query or location.fragment or not _SIZE_PAGE.fullmatch(location.path)):
                 raise SearchError("站点返回了非搜索页，已停止本次请求")
-        with self._open(session, location.path, headers={"Referer": BASE + "/"}) as res:
-            return self._read(res)
+        path, referer, hits = location.path, BASE + "/", []
+        for page in range(1, _PAGE_LIMIT + 1):
+            with self._open(session, path, headers={"Referer": referer}) as res:
+                doc = BeautifulSoup(self._read(res), "html.parser")
+            hits.extend(parse_page(doc))
+            # 只翻本站同一关键词和排序的相邻下一页，不跟随任意链接。
+            next_path = location.path.removesuffix("1.html") + str(page + 1) + ".html"
+            nxt = next((a for a in doc.select("a[href]") if a.get_text(strip=True) == "下一页"), None)
+            if not nxt:
+                break
+            dest = urlsplit(urljoin(BASE + "/", nxt["href"]))
+            if (dest.scheme != "https" or dest.netloc != location.netloc or dest.path != next_path
+                    or dest.fragment or parse_qs(dest.query) != {"pager_direction": ["next"], "time_range": ["all"]}):
+                break
+            referer, path = BASE + path, next_path + "?pager_direction=next&time_range=all"
+        return hits
 
-    def _get(self, path: str, *, keyword: str = "") -> bytes:
+    def _get(self, path: str, *, keyword: str = "") -> bytes | list[dict]:
         try:
             # 只沿用宿主的网络代理。匿名表单会话在本次查询后关闭，不读取 netrc 或已有登录态。
             with Session() as session:
@@ -116,9 +124,9 @@ class YihuaClient:
                 session.proxies.update(settings.PROXY or {})
                 session.headers.update({"Accept": "text/html", "User-Agent": "MoviePilot-Yihua/1.0"})
                 with self._open(session, "/") as response:
-                    home = self._read(response)
+                    self._read(response)
                 if keyword:
-                    return self._search_form(session, home, keyword)
+                    return self._search_form(session, keyword)
                 with self._open(session, path, headers={"Referer": BASE + "/"}) as response:
                     return self._read(response)
         except SearchError:
@@ -156,12 +164,7 @@ class YihuaClient:
             cached = self._cache.get(key)
             if cached and cached[0] > time.monotonic():
                 return cached[1]
-            data = self._get("/search", keyword=key)
-            try:
-                hits = parse_page(data)
-            except SearchError:
-                self._blocked = time.monotonic() + 900
-                raise
+            hits = self._get("/search-filter", keyword=key)
             self._cache[key] = (time.monotonic() + 180, hits)
             self._cache.move_to_end(key)
             if len(self._cache) > 96:

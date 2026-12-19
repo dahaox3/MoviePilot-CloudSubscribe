@@ -26,6 +26,7 @@ from .search.magnet import media_titles
 from .search.matching import media_aliases
 
 _KEY = "yihuagong_preview_v1"
+_POLICY = "zh-subtitle-size-v1"
 _ACTIVE = {"N", "R"}
 
 
@@ -93,7 +94,7 @@ class CloudSubscribe(_PluginBase):
     plugin_name = "网盘订阅助手 · 移花宫"
     plugin_desc = "自动查找订阅缺集，核对后手动提交到 115。"
     plugin_icon = "https://raw.githubusercontent.com/odomu/MoviePilot-Plugins/main/icons/cloud.png"
-    plugin_version = "1.7.14.1"
+    plugin_version = "1.7.14.2"
     plugin_author = "odomu / dahaox3"
     author_url = "https://github.com/dahaox3/MoviePilot-CloudSubscribe"
     plugin_config_prefix = "cloudsubscribe_"
@@ -108,6 +109,8 @@ class CloudSubscribe(_PluginBase):
         self._pool = ThreadPoolExecutor(max_workers=1, thread_name_prefix="yhg")
         self._busy = set()
         self._data = self.get_data(_KEY) or {"auto": True, "results": {}, "orders": {}}
+        # 升级后旧候选不可展示或提交，保留开关及全部防重复记录。
+        self._data["results"] = {k: r for k, r in self._data["results"].items() if r.get("policy") == _POLICY}
         client = YihuaDefinition.create_client({})
         service = YihuaDefinition.create_service(client, {})
         self._provider = YihuaDefinition.create_provider(service, client, {})
@@ -188,7 +191,7 @@ class CloudSubscribe(_PluginBase):
             return True
 
     def _worker(self, sid, automatic):
-        record = {"items": [], "filtered": {}, "message": "", "at": int(time.time())}
+        record = {"policy": _POLICY, "items": [], "filtered": {}, "message": "", "at": int(time.time())}
         try:
             if automatic and (self._stopped.wait(2) or not self._data["auto"]):
                 return
@@ -207,7 +210,10 @@ class CloudSubscribe(_PluginBase):
                 record["missing"] = list(query.target_episodes)
                 service = self._provider.require(SearchCapability.RESOURCE_SEARCH)
                 items, filtered = service.collect(query)
-                record.update(items=items, filtered=filtered, message="" if items else "暂未找到符合条件的版本")
+                message = "" if items else "暂未找到明确标注中文字幕的匹配版本"
+                if not sid and not items:
+                    message = "搜索连接正常，测试片暂无明确标注中文字幕的匹配版本"
+                record.update(items=items, filtered=filtered, message=message)
         except SearchError as exc:
             record.update(message=str(exc), failed=True)
         except Exception as exc:
